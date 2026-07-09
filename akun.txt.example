@@ -1,0 +1,7 @@
+# Example account list
+# Format: email|password
+# IMPORTANT: Each email MUST be different and NOT yet registered in AWS Builder ID
+
+lotti1@cindohub.com|Cobacoba
+lotti2@cindohub.com|Cobacoba
+lotti3@cindohub.com|Cobacoba

@@ -1,0 +1,477 @@
+const puppeteer = require('puppeteer');
+const fs = require('fs');
+const path = require('path');
+
+const TARGET_URL = 'https://router.projecthasan.com';
+const AWS_LOGOUT_URL = 'https://view.awsapps.com/start/';
+const AKUN_FILE = path.join(__dirname, 'akun.txt');
+
+// Google OAuth selectors
+const EMAIL_SELECTOR = '#identifierId';
+const EMAIL_NEXT_SELECTOR = '#identifierNext';
+const PASSWORD_SELECTOR = 'input[type="password"]';
+const PASSWORD_NEXT_SELECTOR = '#passwordNext';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function readAccounts() {
+  const content = fs.readFileSync(AKUN_FILE, 'utf-8').trim();
+  if (!content) return [];
+  return content.split('\n').map((line) => {
+    const [email, password] = line.trim().split('|');
+    return { email, password, raw: line.trim() };
+  }).filter((a) => a.email && a.password);
+}
+
+function removeAccount(rawLine) {
+  const content = fs.readFileSync(AKUN_FILE, 'utf-8');
+  const lines = content.split('\n').filter((l) => l.trim() !== rawLine);
+  fs.writeFileSync(AKUN_FILE, lines.join('\n'));
+}
+
+async function processAccount(email, password, index, total) {
+  console.log(`\n=== Account ${index}/${total}: ${email} ===`);
+  
+  const browser = await puppeteer.launch({
+    executablePath: '/root/.cache/ms-playwright/chromium-1228/chrome-linux64/chrome',
+    headless: 'new',
+    defaultViewport: { width: 1920, height: 1080 },
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-gpu'
+    ]
+  });
+  
+  try {
+    const page = await browser.newPage();
+    
+    // STEP 1: Logout dari AWS apps dulu
+    console.log('\nStep 1: Accessing AWS apps to logout...');
+    try {
+      await page.goto(AWS_LOGOUT_URL, { waitUntil: 'networkidle2', timeout: 20000 });
+      await sleep(2000);
+      
+      // Cari tombol logout/sign out
+      const loggedOut = await page.evaluate(() => {
+        const buttons = Array.from(document.querySelectorAll('button, a, [role="button"]'));
+        for (const btn of buttons) {
+          const text = btn.textContent.toLowerCase();
+          if (text.includes('sign out') || text.includes('logout') || text.includes('log out')) {
+            btn.click();
+            return true;
+          }
+        }
+        return false;
+      });
+      
+      if (loggedOut) {
+        console.log('✓ Logged out from AWS apps');
+        await sleep(3000);
+      } else {
+        console.log('✓ No active AWS session (already logged out)');
+      }
+    } catch (e) {
+      console.log('⚠ Could not access AWS apps:', e.message);
+      console.log('Continuing anyway...');
+    }
+    
+    // STEP 2: Navigate to 9Router Kiro page
+    console.log('\nStep 2: Navigating to 9Router Kiro page...');
+    await page.goto(TARGET_URL + '/dashboard/providers/kiro', { 
+      waitUntil: 'networkidle2', 
+      timeout: 30000 
+    });
+    await sleep(3000);
+    
+    // STEP 3: Click Add button
+    console.log('\nStep 3: Looking for Add button...');
+    
+    const addClicked = await page.evaluate(() => {
+      const buttons = Array.from(document.querySelectorAll('button, a'));
+      for (const btn of buttons) {
+        const text = btn.textContent.toLowerCase();
+        // Skip test connection buttons
+        if (text.includes('test')) continue;
+        if (text.includes('add') && !text.includes('create key')) {
+          btn.click();
+          return { success: true, text: btn.textContent.trim() };
+        }
+      }
+      return { success: false };
+    });
+    
+    if (addClicked.success) {
+      console.log('✓ Clicked button:', addClicked.text);
+    } else {
+      throw new Error('Add button not found');
+    }
+    
+    // Wait for dialog to appear and scroll to bottom
+    await sleep(3000);
+    await page.evaluate(() => {
+      const dialog = document.querySelector('.custom-scrollbar');
+      if (dialog) {
+        dialog.scrollTop = dialog.scrollHeight;
+      }
+    });
+    console.log('✓ Scrolled dialog to bottom');
+    await sleep(1000);
+    
+    // Click Google Account button
+    const googleClicked = await page.evaluate(() => {
+      const buttons = Array.from(document.querySelectorAll('button'));
+      for (const btn of buttons) {
+        const text = btn.textContent || '';
+        if (text.includes('Google Account') || text.includes('account_circle')) {
+          btn.click();
+          return { success: true, text: text.trim().substring(0, 100) };
+        }
+      }
+      return { success: false };
+    });
+    
+    if (!googleClicked.success) {
+      throw new Error('Google Account button not found after scrolling');
+    }
+    console.log('✓ Clicked Google Account button:', googleClicked.text);
+    
+    // Wait a bit for any modal/confirmation
+    await sleep(2000);
+    
+    // Check if there's a confirmation button or "Continue" button
+    const confirmClicked = await page.evaluate(() => {
+      const buttons = Array.from(document.querySelectorAll('button'));
+      for (const btn of buttons) {
+        const text = btn.textContent.toLowerCase();
+        if (text.includes('continue') || text.includes('proceed') || text.includes('confirm') || text.includes('ok')) {
+          btn.click();
+          return { success: true, text: btn.textContent.trim() };
+        }
+      }
+      return { success: false };
+    });
+    
+    if (confirmClicked.success) {
+      console.log('✓ Clicked confirmation button:', confirmClicked.text);
+      await sleep(2000);
+    }
+    
+    // Wait for OAuth popup OR redirect in current page
+    console.log('⏳ Waiting for OAuth popup or redirect...');
+    
+    // Listen for new popup (extend timeout to 15s)
+    const newPagePromise = new Promise(resolve => {
+      browser.once('targetcreated', async target => {
+        const newPage = await target.page();
+        console.log('🔔 New tab detected!');
+        resolve(newPage);
+      });
+      setTimeout(() => {
+        console.log('⏰ Timeout: no new tab after 15s');
+        resolve(null);
+      }, 15000);
+    });
+    
+    // Also check if current page redirects
+    const redirectPromise = page.waitForNavigation({ timeout: 15000 })
+      .then(() => {
+        console.log('🔔 Current page redirected');
+        return page;
+      })
+      .catch(() => {
+        console.log('⏰ Timeout: no redirect in current page after 15s');
+        return null;
+      });
+    
+    // Check all existing pages every 2s
+    const checkExistingPages = async () => {
+      for (let i = 0; i < 7; i++) {
+        await sleep(2000);
+        const allPages = await browser.pages();
+        console.log(`Checking iteration ${i+1}: ${allPages.length} pages open`);
+        for (const p of allPages) {
+          const pUrl = p.url();
+          if (pUrl.includes('google.com') && (pUrl.includes('oauth') || pUrl.includes('accounts'))) {
+            console.log('✓ Found OAuth page:', pUrl);
+            return p;
+          }
+        }
+      }
+      return null;
+    };
+    
+    // Race between all methods
+    const result = await Promise.race([
+      newPagePromise, 
+      redirectPromise,
+      checkExistingPages()
+    ]);
+    
+    let oauthTab = result;
+    
+    if (result) {
+      const url = result.url();
+      console.log('✓ Navigation detected:', url);
+      
+      if (url.includes('google.com') && (url.includes('oauth') || url.includes('accounts'))) {
+        oauthTab = result;
+        console.log('✓ OAuth page found!');
+      } else {
+        console.log('⚠️  Not an OAuth page, checking for other tabs...');
+        // Check all pages
+        const allPages = await browser.pages();
+        for (const p of allPages) {
+          const pUrl = p.url();
+          if (pUrl.includes('google.com') && (pUrl.includes('oauth') || pUrl.includes('accounts'))) {
+            oauthTab = p;
+            console.log('✓ Found OAuth in another tab:', pUrl);
+            break;
+          }
+        }
+      }
+    }
+    
+    if (!oauthTab) {
+      throw new Error('OAuth did not open - button may require different interaction');
+    }
+    
+    await sleep(1000);
+    
+    await oauthTab.bringToFront();
+    
+    // STEP 5: Fill Google OAuth
+    console.log('\nStep 5: Filling Google OAuth...');
+    
+    // Wait for email field
+    console.log('Waiting for email field...');
+    await oauthTab.waitForSelector(EMAIL_SELECTOR, { timeout: 15000 });
+    
+    console.log('Typing email:', email);
+    await oauthTab.type(EMAIL_SELECTOR, email, { delay: 100 });
+    await sleep(1000);
+    
+    console.log('Clicking Next (email)...');
+    await oauthTab.click(EMAIL_NEXT_SELECTOR);
+    await sleep(3000);
+    
+    // Wait for password field
+    console.log('Waiting for password field...');
+    await oauthTab.waitForSelector(PASSWORD_SELECTOR, { visible: true, timeout: 15000 });
+    await sleep(1000);
+    
+    console.log('Typing password...');
+    await oauthTab.type(PASSWORD_SELECTOR, password, { delay: 100 });
+    await sleep(1000);
+    
+    console.log('Clicking Next (password)...');
+    await oauthTab.click(PASSWORD_NEXT_SELECTOR);
+    await sleep(5000);
+    
+    // Wait for OAuth completion and handle any intermediate pages
+    console.log('Waiting for OAuth completion...');
+    
+    // Monitor OAuth tab for redirects (Cognito, Terms of Service, consent, etc.)
+    let redirectDetected = false;
+    const startWait = Date.now();
+    
+    while (Date.now() - startWait < 45000) {
+      try {
+        const oauthUrl = oauthTab.url();
+        
+        // Check for Terms of Service / Workspace Terms
+        if (oauthUrl.includes('workspacetermsofservice') || oauthUrl.includes('speedbump')) {
+          console.log('✓ Terms of Service page detected');
+          await sleep(2000);
+          
+          // Try to click "I agree" / "Accept" / "Continue" button
+          const tosClicked = await oauthTab.evaluate(() => {
+            const buttons = Array.from(document.querySelectorAll('button, [role="button"], a'));
+            for (const btn of buttons) {
+              const text = (btn.textContent || '').toLowerCase();
+              if (text.includes('agree') || text.includes('accept') || text.includes('continue') || text.includes('next')) {
+                btn.click();
+                return { success: true, text: btn.textContent };
+              }
+            }
+            return { success: false };
+          }).catch(() => ({ success: false }));
+          
+          if (tosClicked.success) {
+            console.log('✓ Clicked ToS button:', tosClicked.text);
+            await sleep(3000);
+          }
+        }
+        
+        // Check for consent page
+        if (oauthUrl.includes('consent')) {
+          console.log('✓ Consent page detected');
+          await sleep(2000);
+          
+          const consentClicked = await oauthTab.evaluate(() => {
+            const buttons = Array.from(document.querySelectorAll('button'));
+            for (const btn of buttons) {
+              const text = btn.textContent.toLowerCase();
+              if (text.includes('allow') || text.includes('continue') || text.includes('accept')) {
+                btn.click();
+                return { success: true, text: btn.textContent };
+              }
+            }
+            return { success: false };
+          }).catch(() => ({ success: false }));
+          
+          if (consentClicked.success) {
+            console.log('✓ Clicked consent button:', consentClicked.text);
+            await sleep(3000);
+          }
+        }
+        
+        // Check if OAuth completed (redirect to amazoncognito callback)
+        if (oauthUrl.includes('amazoncognito.com/oauth2/idpresponse')) {
+          console.log('✓ OAuth redirect to Cognito detected:', oauthUrl);
+          redirectDetected = true;
+          break;
+        }
+        
+        // Check if redirected back to 9Router
+        if (oauthUrl.includes('router.projecthasan.com')) {
+          console.log('✓ Redirected back to 9Router');
+          redirectDetected = true;
+          break;
+        }
+      } catch (e) {
+        // Tab closed = OAuth completed
+        console.log('✓ OAuth tab closed (completed)');
+        redirectDetected = true;
+        break;
+      }
+      
+      await sleep(1000);
+    }
+    
+    if (!redirectDetected) {
+      console.log('⏰ OAuth completion timeout after 45s');
+    }
+        
+          // Check if OAuth completed (redirect to amazoncognito callback)
+          if (oauthUrl.includes('amazoncognito.com/oauth2/idpresponse')) {
+            console.log('✓ OAuth redirect to Cognito detected:', oauthUrl);
+            redirectDetected = true;
+            break;
+          }
+        
+          // Check if redirected back to 9Router
+          if (oauthUrl.includes('router.projecthasan.com')) {
+            console.log('✓ Redirected back to 9Router');
+            redirectDetected = true;
+            break;
+          }
+        } catch (e) {
+          // Tab closed = OAuth completed
+          console.log('✓ OAuth tab closed (completed)');
+          redirectDetected = true;
+          break;
+        }
+      
+        await sleep(1000);
+      }
+    
+      if (!redirectDetected) {
+        console.log('⏰ OAuth completion timeout after 45s');
+      }
+    
+    // Give 9Router time to save the account
+    await sleep(5000);
+    
+    // Go back to main page and verify account was added
+    await page.bringToFront();
+    await page.reload({ waitUntil: 'networkidle2' });
+    await sleep(3000);
+    
+    // Count accounts in the page
+    const accountCount = await page.evaluate(() => {
+      const accountDivs = document.querySelectorAll('[class*="connection"], [class*="account"]');
+      // Look for account cards/rows
+      const accounts = Array.from(accountDivs).filter(div => {
+        const text = div.textContent || '';
+        return text.includes('Active') || text.includes('OAuth') || text.includes('Account');
+      });
+      return accounts.length;
+    });
+    
+    console.log(`📊 Total accounts found: ${accountCount}`);
+    
+    if (accountCount === 0) {
+      throw new Error('Account NOT added - verification failed (0 accounts found)');
+    }
+    
+    console.log('✅ Account successfully added!');
+    
+  } catch (error) {
+    console.error('❌ Error processing account:', error.message);
+    console.log('Skipping this account...');
+  } finally {
+    await browser.close();
+    console.log('Browser closed.\n');
+  }
+}
+
+(async () => {
+  console.log('╔════════════════════════════════════════╗');
+  console.log('║  Kiro Bulk Add Bot for 9Router        ║');
+  console.log('╚════════════════════════════════════════╝');
+  console.log('Target URL:', TARGET_URL);
+  console.log('AWS Logout URL:', AWS_LOGOUT_URL);
+  console.log('');
+  
+  if (!fs.existsSync(AKUN_FILE)) {
+    console.error('❌ Error: akun.txt not found!');
+    console.log('Please create akun.txt with format:');
+    console.log('email@gmail.com|password123');
+    process.exit(1);
+  }
+  
+  const accounts = readAccounts();
+  console.log('Total accounts:', accounts.length);
+  console.log('');
+  
+  if (accounts.length === 0) {
+    console.log('No accounts to process. Exiting.');
+    process.exit(0);
+  }
+  
+  let successCount = 0;
+  let failCount = 0;
+  
+  for (let i = 0; i < accounts.length; i++) {
+    const { email, password, raw } = accounts[i];
+    
+    try {
+      await processAccount(email, password, i + 1, accounts.length);
+      successCount++;
+      
+      // Remove from file after success
+      removeAccount(raw);
+      console.log('✓ Removed from akun.txt:', email);
+      
+    } catch (error) {
+      console.error('Failed to process:', email);
+      failCount++;
+    }
+    
+    if (i < accounts.length - 1) {
+      console.log('⏳ Waiting 5 seconds before next account...\n');
+      await sleep(5000);
+    }
+  }
+  
+  console.log('\n╔════════════════════════════════════════╗');
+  console.log('║           FINAL SUMMARY                ║');
+  console.log('╚════════════════════════════════════════╝');
+  console.log('✅ Success:', successCount);
+  console.log('❌ Failed:', failCount);
+  console.log('📊 Total:', accounts.length);
+  console.log('');
+  
+})();

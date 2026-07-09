@@ -1,0 +1,22 @@
+{
+  "name": "add-mass-account-kiro-to-9router",
+  "version": "1.0.0",
+  "main": "bot.js",
+  "scripts": {
+    "start": "node bot.js",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [
+    "kiro",
+    "9router",
+    "automation",
+    "puppeteer"
+  ],
+  "author": "Hasan",
+  "license": "MIT",
+  "description": "Bot Puppeteer untuk menambahkan akun Kiro secara bulk ke 9Router",
+  "dependencies": {
+    "playwright": "^1.61.1",
+    "puppeteer": "^24.43.1"
+  }
+}
